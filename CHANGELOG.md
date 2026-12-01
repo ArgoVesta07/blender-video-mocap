@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+- Rigify support (generated rigs), with automatic rig type detection
+- Root motion: the character travels across the floor like the person in the video
+  (estimated from the body's size and position in the frame; Camera FOV, Root Smoothing, Depth Travel)
+- Bake now matches the live result exactly for controls with their own parent-switch constraints
+  (Auto-Rig Pro pole targets were offset before)
+- Rest foot direction measured from the toe bone, so rigs whose foot control points backward work
+
 ## 0.2.1
 - Full hand orientation (direction and twist) from wrist, index and pinky
 - Full foot orientation from heel and toe; optional flat feet

@@ -5,16 +5,18 @@
 # the GNU General Public License as published by the Free Software Foundation, either
 # version 3 of the License, or (at your option) any later version. See LICENSE.
 
-# Video Mocap (Blender add-on): import pose JSON and drive an Auto-Rig Pro rig.
+# Video Mocap (Blender add-on): import pose JSON and drive an Auto-Rig Pro or Rigify rig.
 #
 # v0.1  import the 33 MediaPipe landmarks as animated empties (+ stick figure)
 # v0.2  trim, "Apply to Rig" (IK retarget onto Auto-Rig Pro controls), bake to keyframes
+# v0.3  Rigify support, root motion, exact bake for controls with parent-switch constraints
 
 import json
+import math
 import os
 
 import bpy
-from bpy.props import BoolProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty, StringProperty
 from bpy.types import Operator, Panel, PropertyGroup
 from mathutils import Matrix, Quaternion, Vector
 
@@ -49,21 +51,66 @@ CONNECTIONS = [
 
 FOOT_POINTS = (27, 28, 29, 30, 31, 32)
 
-# Auto-Rig Pro control bones driven by the retarget.
-ARP = {
-    "root": "c_root_master.x",
-    "chest": "c_spine_03.x",
-    "head": "c_head.x",
-    "hand_l": "c_hand_ik.l", "hand_r": "c_hand_ik.r",
-    "foot_l": "c_foot_ik.l", "foot_r": "c_foot_ik.r",
-    "arm_pole_l": "c_arms_pole.l", "arm_pole_r": "c_arms_pole.r",
-    "leg_pole_l": "c_leg_pole.l", "leg_pole_r": "c_leg_pole.r",
+# Rig profiles: which controls the retarget drives, and which rest-pose bones measure the body.
+# "{s}" is replaced by the side suffix of the profile.
+PROFILES = {
+    "ARP": {
+        "label": "Auto-Rig Pro",
+        "sides": ("l", "r"),
+        "root": "c_root_master.x", "chest": "c_spine_03.x", "head": "c_head.x",
+        "hand": "c_hand_ik.{s}", "foot": "c_foot_ik.{s}",
+        "arm_pole": "c_arms_pole.{s}", "leg_pole": "c_leg_pole.{s}",
+        "arm": ("c_arm_fk.{s}", "c_forearm_fk.{s}", "c_hand_fk.{s}"),
+        "leg": ("c_thigh_fk.{s}", "c_leg_fk.{s}", "c_foot_fk.{s}"),
+        "toe": "c_toes_fk.{s}",
+        "index": "c_index1_base.{s}", "pinky": "c_pinky1_base.{s}",
+        # (bone, custom property, value) set on Apply so arms and legs use IK with pole targets
+        "ik_props": (("c_hand_ik.{s}", "ik_fk_switch", 0.0), ("c_foot_ik.{s}", "ik_fk_switch", 0.0)),
+    },
+    "RIGIFY": {
+        "label": "Rigify",
+        "sides": ("L", "R"),
+        "root": "torso", "chest": "chest", "head": "head",
+        "hand": "hand_ik.{s}", "foot": "foot_ik.{s}",
+        "arm_pole": "upper_arm_ik_target.{s}", "leg_pole": "thigh_ik_target.{s}",
+        "arm": ("ORG-upper_arm.{s}", "ORG-forearm.{s}", "ORG-hand.{s}"),
+        "leg": ("ORG-thigh.{s}", "ORG-shin.{s}", "ORG-foot.{s}"),
+        "toe": "ORG-toe.{s}",
+        "index": "ORG-f_index.01.{s}", "pinky": "ORG-f_pinky.01.{s}",
+        "ik_props": (("upper_arm_parent.{s}", "IK_FK", 0.0), ("thigh_parent.{s}", "IK_FK", 0.0),
+                     ("upper_arm_parent.{s}", "pole_vector", True), ("thigh_parent.{s}", "pole_vector", True)),
+    },
 }
-# Rest-pose bones used to measure the character's limbs.
-ARP_MEASURE = {
-    "arm": ("c_arm_fk.l", "c_forearm_fk.l", "c_hand_fk.l"),
-    "leg": ("c_thigh_fk.l", "c_leg_fk.l", "c_foot_fk.l"),
-}
+SIDES = ("l", "r")   # internal side keys
+
+
+def side_name(profile, side, template):
+    return template.format(s=profile["sides"][SIDES.index(side)])
+
+
+def control_map(profile):
+    """Internal key (root, hand_l, leg_pole_r, ...) -> bone name."""
+    m = {k: profile[k] for k in ("root", "chest", "head")}
+    for side in SIDES:
+        for k in ("hand", "foot", "arm_pole", "leg_pole"):
+            m[f"{k}_{side}"] = side_name(profile, side, profile[k])
+    return m
+
+
+def required_bones(profile):
+    names = list(control_map(profile).values())
+    for side in SIDES:
+        names += [side_name(profile, side, t) for t in profile["arm"] + profile["leg"]]
+    return names
+
+
+def detect_profile(rig):
+    for key, prof in PROFILES.items():
+        if all(n in rig.data.bones for n in required_bones(prof)):
+            return key
+    return None
+
+
 CON_PREFIX = "VM_"
 
 
@@ -155,13 +202,55 @@ def straighten(tracks):
     for f in range(n):
         ups += (v("left_shoulder", f) + v("right_shoulder", f) - v("left_hip", f) - v("right_hip", f))
     if ups.length < 1e-6:
-        return tracks
+        return tracks, Matrix.Identity(3)
     fix = ups.rotation_difference(Vector((0, 0, 1))).to_matrix()
-    return [None if t is None else [tuple(fix @ Vector(p)) for p in t] for t in tracks]
+    return [None if t is None else [tuple(fix @ Vector(p)) for p in t] for t in tracks], fix
 
 
-def process(data, trim_start, trim_end, min_visibility, smooth_radius, put_on_ground, auto_straighten=True):
-    """Full pipeline: trim -> axes -> gap fill -> straighten -> smooth -> ground. Returns Vector tracks or raises."""
+# Segments used to compare the body's real size (world landmarks, meters) with its size on screen.
+# Only up-down segments (torso and legs): shoulder/hip width shrinks on screen when the person turns.
+SIZE_SEGMENTS = ((11, 23), (12, 24), (23, 25), (25, 27), (24, 26), (26, 28))
+
+
+def root_track(frames, width, height, fov_deg):
+    """Estimate where the hips are in camera space, per frame (Blender axes, meters), or None.
+
+    MediaPipe's world landmarks are centered on the hips, so they never travel. The travel comes
+    from the 2D image landmarks: distance to the camera from how big the body looks (pinhole camera
+    with the given field of view along the long side of the frame), and sideways position from
+    where the hips are in the picture.
+    """
+    if not width or not height:
+        return None
+    f_px = (max(width, height) * 0.5) / math.tan(math.radians(fov_deg) * 0.5)
+    out = []
+    for fr in frames:
+        world, image = fr.get("world"), fr.get("image")
+        if not world or not image:
+            out.append(None)
+            continue
+        l3d = l2d = 0.0
+        for a, b in SIZE_SEGMENTS:
+            wa, wb = Vector(world[a][:3]), Vector(world[b][:3])
+            l3d += (wa - wb).length
+            l2d += math.hypot((image[a][0] - image[b][0]) * width, (image[a][1] - image[b][1]) * height)
+        if l2d < 1e-3:
+            out.append(None)
+            continue
+        depth = f_px * l3d / l2d
+        u = (image[23][0] + image[24][0]) * 0.5 * width - width * 0.5
+        v = (image[23][1] + image[24][1]) * 0.5 * height - height * 0.5
+        x, y_down = u * depth / f_px, v * depth / f_px
+        out.append((x, depth, -y_down))
+    return fill_gaps(out)
+
+
+def process(data, trim_start, trim_end, min_visibility, smooth_radius, put_on_ground, auto_straighten=True,
+            root_motion=False, fov=65.0, root_smooth=8, depth_amount=1.0):
+    """Full pipeline: trim -> axes -> gap fill -> straighten -> smooth -> (root motion) -> ground.
+
+    Returns (tracks, frames): tracks[landmark] = list of Vector per frame, or None if never seen.
+    """
     frames = data["frames"]
     end = len(frames) - trim_end
     frames = frames[trim_start:end]
@@ -170,10 +259,23 @@ def process(data, trim_start, trim_end, min_visibility, smooth_radius, put_on_gr
     tracks = [fill_gaps(t) for t in to_blender_tracks(frames, min_visibility)]
     if all(t is None for t in tracks):
         raise ValueError("No pose was detected in this part of the video")
+    fix = Matrix.Identity(3)
     needed = ("left_hip", "right_hip", "left_shoulder", "right_shoulder")
     if auto_straighten and all(tracks[L[nm]] is not None for nm in needed):
-        tracks = straighten(tracks)
+        tracks, fix = straighten(tracks)
     tracks = [smooth(t, smooth_radius) if t else None for t in tracks]
+
+    if root_motion:
+        rt = root_track(frames, data.get("width"), data.get("height"), fov)
+        if rt:
+            rt = smooth([tuple(fix @ Vector(p)) for p in rt], root_smooth)
+            x0, y0 = rt[0][0], rt[0][1]
+            # Travel on the floor only (X sideways, Y toward/away from the camera). Height stays from
+            # the body itself, because the camera's estimate of it is much noisier.
+            moves = [((x - x0), (y - y0) * depth_amount, 0.0) for x, y, _z in rt]
+            tracks = [None if t is None else [(p[0] + m[0], p[1] + m[1], p[2]) for p, m in zip(t, moves)]
+                      for t in tracks]
+
     lift = ground_offset(tracks) if put_on_ground else 0.0
     out = []
     for t in tracks:
@@ -304,6 +406,17 @@ class VMOCAP_Settings(PropertyGroup):
     scale: FloatProperty(name="Scale", default=1.0, min=0.01,
                          description="1.0 = real size of the person in the video")
     put_on_ground: BoolProperty(name="Feet on Ground", default=True)
+    root_motion: BoolProperty(name="Root Motion", default=True,
+                              description="Move the character across the floor like the person in the video. "
+                                          "Off = animation stays in place")
+    camera_fov: FloatProperty(name="Camera FOV", default=65.0, min=10.0, max=150.0,
+                              description="Field of view of the camera that filmed the video, along the long "
+                                          "side of the frame. Phone main cameras are about 63-70 degrees")
+    root_smooth: IntProperty(name="Root Smoothing", default=8, min=0, max=30,
+                             description="Extra smoothing for the travel across the floor")
+    depth_amount: FloatProperty(name="Depth Travel", default=1.0, min=0.0, max=1.0, subtype='FACTOR',
+                                description="How much of the movement toward/away from the camera to keep. "
+                                            "It is the noisiest direction for a single camera")
     auto_straighten: BoolProperty(name="Auto Straighten", default=True,
                                   description="Fix the lean caused by a low, high or tilted camera")
     flat_feet: BoolProperty(name="Flat Feet", default=True,
@@ -312,7 +425,12 @@ class VMOCAP_Settings(PropertyGroup):
                             description="Set the scene frame rate to the video frame rate")
     preview_mesh: BoolProperty(name="Stick Figure", default=True)
     target_rig: PointerProperty(name="Rig", type=bpy.types.Object, poll=poll_armature,
-                                description="Auto-Rig Pro armature to drive")
+                                description="Character armature to drive (Auto-Rig Pro or generated Rigify rig)")
+    rig_type: EnumProperty(name="Rig Type", default='AUTO', items=(
+        ('AUTO', "Auto Detect", "Recognize the rig from its bone names"),
+        ('ARP', "Auto-Rig Pro", ""),
+        ('RIGIFY', "Rigify", "A generated Rigify rig (not the metarig)"),
+    ))
 
 
 def read_clip(context, op):
@@ -325,7 +443,8 @@ def read_clip(context, op):
     try:
         data = load_pose_json(path)
         tracks, frames = process(data, s.trim_start, s.trim_end, s.min_visibility,
-                                 s.smooth_radius, s.put_on_ground, s.auto_straighten)
+                                 s.smooth_radius, s.put_on_ground, s.auto_straighten,
+                                 s.root_motion, s.camera_fov, s.root_smooth, s.depth_amount)
     except (ValueError, KeyError, json.JSONDecodeError) as e:
         op.report({'ERROR'}, f"Cannot use file: {e}")
         return None
@@ -390,7 +509,7 @@ class VMOCAP_OT_import(Operator):
 
 # ---------------------------------------------------------------- retarget onto Auto-Rig Pro
 
-def build_targets(tracks, rig, flat_feet=True):
+def build_targets(tracks, rig, profile, flat_feet=True):
     """Compute per-frame world matrices for every driven control. Returns (dict key -> list[Matrix], scale).
 
     The torso orientation comes from the video. Arms and legs are re-attached to the character's
@@ -407,16 +526,19 @@ def build_targets(tracks, rig, flat_feet=True):
     def rest_rot(name):
         return arm.bones[name].matrix_local.to_3x3().normalized()
 
+    ctl = control_map(profile)
+    sn = lambda side, t: side_name(profile, side, t)
+
     # Character measurements (armature space, rest pose).
-    a = [head(n) for n in ARP_MEASURE["arm"]]
-    g = [head(n) for n in ARP_MEASURE["leg"]]
+    a = [head(sn("l", t)) for t in profile["arm"]]
+    g = [head(sn("l", t)) for t in profile["leg"]]
     rig_arm = (a[1] - a[0]).length + (a[2] - a[1]).length
     rig_leg = (g[1] - g[0]).length + (g[2] - g[1]).length
-    R_r = head(ARP["root"])
-    C_r = head(ARP["chest"])
-    S_r = {"l": head("c_arm_fk.l"), "r": head("c_arm_fk.r")}
-    H_r = {"l": head("c_thigh_fk.l"), "r": head("c_thigh_fk.r")}
-    hip_drop = R_r.z - (H_r["l"].z + H_r["r"].z) * 0.5   # rig root sits above the hip joints
+    R_r = head(ctl["root"])
+    C_r = head(ctl["chest"])
+    S_r = {side: head(sn(side, profile["arm"][0])) for side in SIDES}
+    H_r = {side: head(sn(side, profile["leg"][0])) for side in SIDES}
+    H_mid = (H_r["l"] + H_r["r"]) * 0.5   # the root control usually sits above/behind the hip joints
 
     T = lambda name: tracks[L[name]]
     n = len(T("nose"))
@@ -430,23 +552,21 @@ def build_targets(tracks, rig, flat_feet=True):
     # Rest-pose hand and foot frames measured on the character, in the same convention used
     # for the video: hand Y = wrist -> knuckles, hand X = pinky -> index; foot Y = heel -> toe, Z = up.
     rest_hand, rest_foot = {}, {}
-    for side in ("l", "r"):
-        hb = arm.bones[ARP[f"hand_{side}"]]
+    for side in SIDES:
+        hb = arm.bones[sn(side, profile["arm"][2])]
         y = hb.matrix_local.col[1].to_3d()
-        idx, pky = arm.bones.get(f"c_index1_base.{side}"), arm.bones.get(f"c_pinky1_base.{side}")
-        if idx and pky:
-            xh = idx.head_local - pky.head_local
-        else:   # assume palms down in the rest pose
-            xh = Vector((0, -1, 0))
+        idx, pky = arm.bones.get(sn(side, profile["index"])), arm.bones.get(sn(side, profile["pinky"]))
+        xh = idx.head_local - pky.head_local if idx and pky else Vector((0, -1, 0))  # else assume palms down
         rest_hand[side] = frame_y(y, xh, 'X') or Matrix.Identity(3)
-        fy = arm.bones[ARP[f"foot_{side}"]].matrix_local.col[1].to_3d()
+        foot_b, toe_b = arm.bones[sn(side, profile["leg"][2])], arm.bones.get(sn(side, profile["toe"]))
+        fy = (toe_b.head_local - foot_b.head_local) if toe_b else Vector((0, -1, 0))
         fy.z = 0.0
-        rest_foot[side] = frame_y(fy, Vector((0, 0, 1)), 'Z') or Matrix.Identity(3)
+        rest_foot[side] = frame_y(fy, Vector((0, 0, 1)), 'Z') or frame_y(Vector((0, -1, 0)), Vector((0, 0, 1)), 'Z')
 
     keys = ("root", "chest", "head", "hand_l", "hand_r", "foot_l", "foot_r",
             "arm_pole_l", "arm_pole_r", "leg_pole_l", "leg_pole_r")
     out = {key: [] for key in keys}
-    rest = {key: rest_rot(ARP[key]) for key in ("root", "chest", "head", "hand_l", "hand_r", "foot_l", "foot_r")}
+    rest = {key: rest_rot(ctl[key]) for key in ("root", "chest", "head", "hand_l", "hand_r", "foot_l", "foot_r")}
     last_rot, last_pole = {}, {}
 
     def place(key, loc_local, rot_local=None):
@@ -495,7 +615,7 @@ def build_targets(tracks, rig, flat_feet=True):
                      if hy.length > 1e-6 else None)
 
         # Body position: video hips -> character root.
-        root = hips * k_leg + Vector((0, 0, hip_drop))
+        root = hips * k_leg + d_hips @ (R_r - H_mid)
         place("root", root, d_hips @ rest["root"])
         chest = root + d_hips @ (C_r - R_r)
         place("chest", chest, d_chest @ rest["chest"])
@@ -566,7 +686,7 @@ def remove_retarget(rig):
 class VMOCAP_OT_apply(Operator):
     bl_idname = "video_mocap.apply_rig"
     bl_label = "Apply to Rig"
-    bl_description = ("Drive the Auto-Rig Pro controls (IK hands/feet, poles, hips, chest, head) "
+    bl_description = ("Drive the rig's controls (IK hands/feet, poles, hips, chest, head) "
                       "with the capture, using constraints. Nothing is baked yet")
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -576,10 +696,14 @@ class VMOCAP_OT_apply(Operator):
         if rig is None:
             self.report({'ERROR'}, "Pick the character's rig first")
             return {'CANCELLED'}
-        missing = [b for b in list(ARP.values()) + [n for t in ARP_MEASURE.values() for n in t]
-                   if b not in rig.data.bones]
+        key = detect_profile(rig) if s.rig_type == 'AUTO' else s.rig_type
+        if key is None:
+            self.report({'ERROR'}, "Rig type not recognized. Supported: Auto-Rig Pro, Rigify (generated rig)")
+            return {'CANCELLED'}
+        profile = PROFILES[key]
+        missing = [b for b in required_bones(profile) if b not in rig.data.bones]
         if missing:
-            self.report({'ERROR'}, "Not an Auto-Rig Pro rig, missing bones: " + ", ".join(missing[:5]))
+            self.report({'ERROR'}, f"Not a {profile['label']} rig, missing bones: " + ", ".join(missing[:5]))
             return {'CANCELLED'}
         clip = read_clip(context, self)
         if clip is None:
@@ -594,7 +718,14 @@ class VMOCAP_OT_apply(Operator):
         scene = context.scene
         frames = setup_timeline(scene, s, data, len(frames_data))
         remove_retarget(rig)
-        mats, k = build_targets(tracks, rig, s.flat_feet)
+        # IK mode with pole targets, before measuring anything.
+        for side in SIDES:
+            for bone_t, prop, value in profile["ik_props"]:
+                pb = rig.pose.bones.get(side_name(profile, side, bone_t))
+                if pb is not None and prop in pb.keys():
+                    pb[prop] = value
+        rig["vm_profile"] = key
+        mats, k = build_targets(tracks, rig, profile, s.flat_feet)
         coll = target_collection(scene, rig)
 
         targets = {}
@@ -611,7 +742,7 @@ class VMOCAP_OT_apply(Operator):
             targets[key] = emp
         coll.hide_viewport = False
 
-        for key, bone in ARP.items():
+        for key, bone in control_map(profile).items():
             pb = rig.pose.bones[bone]
             if key in ("root", "hand_l", "hand_r", "foot_l", "foot_r") or "pole" in key:
                 c = pb.constraints.new('COPY_LOCATION')
@@ -623,14 +754,9 @@ class VMOCAP_OT_apply(Operator):
                 c.target = targets[key]
                 c.mix_mode = 'REPLACE'
 
-        # Make sure arms and legs are in IK mode.
-        for bone in ("c_hand_ik.l", "c_hand_ik.r", "c_foot_ik.l", "c_foot_ik.r"):
-            pb = rig.pose.bones[bone]
-            if "ik_fk_switch" in pb.keys():
-                pb["ik_fk_switch"] = 0.0
         rig.update_tag()
         scene.frame_set(s.start_frame)
-        self.report({'INFO'}, f"Rig '{rig.name}' now follows the capture ({len(frames)} frames). "
+        self.report({'INFO'}, f"{profile['label']} rig '{rig.name}' now follows the capture ({len(frames)} frames). "
                               f"Use Bake to turn it into keyframes")
         return {'FINISHED'}
 
@@ -654,7 +780,8 @@ class VMOCAP_OT_bake(Operator):
             self.report({'ERROR'}, "Run Apply to Rig first")
             return {'CANCELLED'}
         scene = context.scene
-        bones = [rig.pose.bones[b] for b in ARP.values()]
+        profile = PROFILES.get(rig.get("vm_profile", ""), None) or PROFILES[detect_profile(rig) or "ARP"]
+        bones = [rig.pose.bones[b] for b in control_map(profile).values()]
         f0, f1 = scene.frame_start, scene.frame_end
 
         # Sample the final (constrained) pose in armature space for every frame first.
@@ -668,17 +795,35 @@ class VMOCAP_OT_bake(Operator):
         if ad.action is None:
             ad.action = bpy.data.actions.new(f"{rig.name}_mocap")
 
+        # Controls that still have the rig's own constraints (e.g. Auto-Rig Pro pole parent switches)
+        # need a correction, because pb.matrix ignores constraints when it is assigned.
+        constrained = {pb.name for pb in bones
+                       if any(not c.mute and c.influence > 0 for c in pb.constraints)}
+
+        def key(pb, f):
+            pb.keyframe_insert("location", frame=f)
+            if pb.rotation_mode == 'QUATERNION':
+                pb.keyframe_insert("rotation_quaternion", frame=f)
+            else:
+                pb.keyframe_insert("rotation_euler", frame=f)
+
         # Write keys bone by bone, parents first, re-evaluating so pb.matrix assignment is correct.
         for f, mats in samples:
             scene.frame_set(f)
             for pb, m in zip(bones, mats):
                 pb.matrix = m
                 context.view_layer.update()
-                pb.keyframe_insert("location", frame=f)
-                if pb.rotation_mode == 'QUATERNION':
-                    pb.keyframe_insert("rotation_quaternion", frame=f)
-                else:
-                    pb.keyframe_insert("rotation_euler", frame=f)
+                if pb.name in constrained:
+                    x = m.copy()                        # matrix we assigned
+                    for _ in range(4):
+                        got = pb.matrix.copy()          # evaluated, after the rig's constraints
+                        if (got.translation - m.translation).length < 1e-5:
+                            break
+                        # The constraints act as  got = C @ x,  so  C = got @ x^-1  and we need  C @ x' = m.
+                        x = x @ got.inverted_safe() @ m
+                        pb.matrix = x
+                        context.view_layer.update()
+                key(pb, f)
 
         if self.step > 1:
             for fc in iter_rig_fcurves(rig):
@@ -737,6 +882,13 @@ class VMOCAP_PT_panel(Panel):
         col.prop(s, "put_on_ground")
         col.prop(s, "auto_straighten")
         col.prop(s, "match_fps")
+        col.separator()
+        col.prop(s, "root_motion")
+        sub = col.column()
+        sub.active = s.root_motion
+        sub.prop(s, "camera_fov")
+        sub.prop(s, "root_smooth")
+        sub.prop(s, "depth_amount")
 
         box = layout.box()
         box.label(text="1. Check the capture", icon='HIDE_OFF')
@@ -745,8 +897,9 @@ class VMOCAP_PT_panel(Panel):
         box.operator(VMOCAP_OT_import.bl_idname, icon='IMPORT')
 
         box = layout.box()
-        box.label(text="2. Character (Auto-Rig Pro)", icon='ARMATURE_DATA')
+        box.label(text="2. Character", icon='ARMATURE_DATA')
         box.prop(s, "target_rig")
+        box.prop(s, "rig_type")
         box.prop(s, "flat_feet")
         box.operator(VMOCAP_OT_apply.bl_idname, icon='CON_ARMATURE')
         row = box.row(align=True)

@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "video_mocap"
-version = "0.2.1"
+version = "0.3.0"
 name = "Video Mocap"
-tagline = "Motion capture from video onto an Auto-Rig Pro rig"
+tagline = "Motion capture from a single video onto your rig"
 maintainer = "Oput"
 website = "https://github.com/ArgoVesta07/blender-video-mocap"
 type = "add-on"
