@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.pyc
+capture/venv/
+venv/
+
+# MediaPipe models (downloaded automatically, Apache-2.0, ~30 MB each)
+*.task
+
+# Your own captures: videos, pose data and previews (may show faces and rooms)
+*.mp4
+*.mov
+*.MOV
+*.m4v
+*.avi
+*.mkv
+*_pose.json
+*_preview.mp4
+
+# Blender files and build output
+*.blend
+*.blend1
+dist/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini

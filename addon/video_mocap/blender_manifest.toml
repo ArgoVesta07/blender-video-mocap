@@ -1,0 +1,16 @@
+schema_version = "1.0.0"
+
+id = "video_mocap"
+version = "0.2.1"
+name = "Video Mocap"
+tagline = "Motion capture from video onto an Auto-Rig Pro rig"
+maintainer = "Oput"
+website = "https://github.com/ArgoVesta07/blender-video-mocap"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Read pose JSON files made by mocap_extract.py"
