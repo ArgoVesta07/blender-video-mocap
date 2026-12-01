@@ -4,7 +4,7 @@ Markerless motion capture for Blender from an ordinary video. Record yourself wi
 
 ![Demo: a Rigify mannequin driven by a phone video](docs/demo.gif)
 
-*A Rigify mannequin animated from one phone video. Arms, legs, torso, head and travel across the floor all come from the capture.*
+*The demo mannequin (`tools/make_demo_mannequin.py`) animated from one phone video. Arms, legs, torso, head and travel across the floor all come from the capture.*
 
 - Works with one camera. No suit, no markers, and no paid service.
 - Everything runs locally on your computer.
@@ -82,6 +82,7 @@ Options (add them after the file name):
 |---|---|
 | `--model lite / full / heavy` | Speed versus accuracy (default `heavy`) |
 | `--rotate 90 / 180 / 270` | Rotate frames if the video comes out sideways |
+| `--blur-face` | Pixelate the face in the preview video, so you can share it |
 
 ### 3. Apply in Blender
 
@@ -105,6 +106,10 @@ In the **Mocap** tab:
 | Camera FOV | Field of view of the camera that filmed the video, along the long side. Phones are about 63 to 70° |
 | Root Smoothing | Extra smoothing for the travel across the floor |
 | Depth Travel | How much of the toward/away movement to keep (the noisiest direction for one camera) |
+
+## No character yet? Try the demo mannequin
+
+`tools/make_demo_mannequin.py` builds a simple Rigify mannequin (the one in the GIF above). In Blender, open the **Scripting** workspace, open the file and click **Run Script**. Then pick `rig` in the Video Mocap panel.
 
 ## Driven controls
 

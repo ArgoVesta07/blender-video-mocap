@@ -86,6 +86,36 @@ def rotate_frame(frame, degrees):
     return frame
 
 
+class FaceBlur:
+    """Pixelates the head in the preview video, so it can be shared without showing the face.
+
+    Uses the face/ear landmarks of the pose. When a frame has no pose, the last head position is
+    reused; before the first detection the whole frame is blurred, to stay on the safe side.
+    """
+
+    def __init__(self):
+        self.last = None
+
+    def apply(self, frame, image_landmarks):
+        h, w = frame.shape[:2]
+        if image_landmarks:
+            pts = [(image_landmarks[i][0] * w, image_landmarks[i][1] * h) for i in range(11)]
+            cx = sum(p[0] for p in pts) / len(pts)
+            cy = sum(p[1] for p in pts) / len(pts)
+            r = max(((px - cx) ** 2 + (py - cy) ** 2) ** 0.5 for px, py in pts)
+            self.last = (cx, cy, max(r * 2.2, 0.04 * max(w, h)))
+        if self.last is None:
+            return cv2.GaussianBlur(frame, (0, 0), 25)
+        cx, cy, r = self.last
+        x0, y0 = max(0, int(cx - r)), max(0, int(cy - r * 1.2))
+        x1, y1 = min(w, int(cx + r)), min(h, int(cy + r))
+        if x1 > x0 and y1 > y0:
+            roi = frame[y0:y1, x0:x1]
+            small = cv2.resize(roi, (6, 6), interpolation=cv2.INTER_AREA)
+            frame[y0:y1, x0:x1] = cv2.resize(small, (x1 - x0, y1 - y0), interpolation=cv2.INTER_NEAREST)
+        return frame
+
+
 def draw_preview(frame, image_landmarks):
     h, w = frame.shape[:2]
     pts = [(int(x * w), int(y * h)) for x, y, _z, _v in image_landmarks]
@@ -106,6 +136,8 @@ def main():
                     help="rotate frames if the video comes out sideways")
     ap.add_argument("--preview", action="store_true",
                     help="also write a video with the detected skeleton drawn on it")
+    ap.add_argument("--blur-face", action="store_true",
+                    help="pixelate the face in the preview video (for sharing)")
     args = ap.parse_args()
 
     if not os.path.exists(args.video):
@@ -130,6 +162,7 @@ def main():
     )
 
     writer = None
+    blur = FaceBlur() if args.blur_face else None
     frames = []
     width = height = 0
     detected = 0
@@ -167,6 +200,8 @@ def main():
                 if writer is None:
                     writer = cv2.VideoWriter(base + "_preview.mp4", cv2.VideoWriter_fourcc(*"mp4v"),
                                              fps, (width, height))
+                if blur:
+                    frame = blur.apply(frame, entry["image"])
                 if entry["image"]:
                     frame = draw_preview(frame, entry["image"])
                 writer.write(frame)

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- `--blur-face` option for the capture preview video
+- `tools/make_demo_mannequin.py`: builds a Rigify mannequin for testing
+- New demo GIF with the smoother mannequin
+
 ## 0.3.0
 - Rigify support (generated rigs), with automatic rig type detection
 - Root motion: the character travels across the floor like the person in the video
